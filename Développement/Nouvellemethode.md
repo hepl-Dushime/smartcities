@@ -8,11 +8,10 @@
 #include <ctype.h>
 #include <time.h>
 
-// Adapte ces deux GPIO selon le port Grove branché sur SET1 (broche 6) et RESET1 (broche 4)
-// Évite GPIO 12 (utilisé en interne par la RTC sur le M5TimerCAM).
-constexpr uint8_t SET_CD4013_PIN = 13;    // Impulsion HIGH -> Q1 = 1 -> alimente le PIR
-constexpr uint8_t RESET_CD4013_PIN = 4;   // Impulsion HIGH -> Q1 = 0 -> coupe le PIR (si libre)
-constexpr bool PILOTER_LED_GPIO4 = false; // Passe à true seulement si tu n'utilises pas GPIO 4 pour RESET1 ni le 2N7000
+// Commande de la bascule CD4013 qui alimente le PIR.
+constexpr uint8_t SET_CD4013_PIN = 13;
+constexpr uint8_t RESET_CD4013_PIN = 4;
+constexpr bool PILOTER_LED_GPIO4 = false;
 
 const char* AP_SSID = "Nichoir-Config";
 const char* AP_PASSWORD = "Configurer123";
@@ -21,12 +20,12 @@ const char* TOPIC_PHOTO = "nichoir/1/photo";
 const char* TOPIC_BATTERIE = "batterylevel";
 const char* TOPIC_CONFIG = "nichoir/1/config/set";
 
-constexpr uint32_t DELAI_PHOTO_SEC = 5UL * 60;          // 5 min entre deux photos
-constexpr uint32_t INTERVALLE_REVEIL_RTC_SEC = 5UL * 60; // Réveil RTC toutes les 5 min
-constexpr uint32_t DELAI_BATTERIE_SEC = 24UL * 60 * 60; // Batterie 1x / jour
-constexpr uint32_t FENETRE_GALERIE_MS = 5000;           // 5 s avant extinction
-constexpr uint32_t TIMEOUT_RESEAU_MS = 30000;           // 30 s max avant extinction si Wi-Fi/MQTT HS
-constexpr uint32_t INTERVALLE_MQTT_MS = 1000;           // 1 s entre deux essais MQTT
+constexpr uint32_t DELAI_PHOTO_SEC = 5UL * 60;
+constexpr uint32_t INTERVALLE_REVEIL_RTC_SEC = 5UL * 60;
+constexpr uint32_t DELAI_BATTERIE_SEC = 24UL * 60 * 60;
+constexpr uint32_t FENETRE_GALERIE_MS = 5000;
+constexpr uint32_t TIMEOUT_RESEAU_MS = 30000;
+constexpr uint32_t INTERVALLE_MQTT_MS = 1000;
 
 WiFiClient wifiClient;
 PubSubClient mqtt(wifiClient);
@@ -34,7 +33,6 @@ WebServer serveur(80);
 DNSServer dns;
 Preferences prefs;
 
-// Ces paramètres peuvent changer depuis le portail ou depuis la galerie.
 String wifiSSID;
 String wifiPassword;
 IPAddress broker;
@@ -60,7 +58,7 @@ uint32_t dernierePhoto = 0;
 uint32_t derniereBatterie = 0;
 
 
-// ---------- Commande de la bascule CD4013 (alimentation PIR) ----------
+// ---------- Commande du PIR ----------
 
 void impulserBroche(uint8_t broche, uint16_t dureeMs = 50) {
   digitalWrite(broche, HIGH);
@@ -69,26 +67,26 @@ void impulserBroche(uint8_t broche, uint16_t dureeMs = 50) {
 }
 
 void couperPIR() {
-  // Coupe l'alimentation du PIR (Q1 -> 0) pendant la fenêtre anti-spam de 5 min
   impulserBroche(RESET_CD4013_PIN, 50);
   pirAutoriseAuRepos = false;
 }
 
 void activerPIR() {
-  // Alimente le PIR (Q1 -> 1) pour qu'il puisse réveiller l'ESP32 via AWAKE
   impulserBroche(SET_CD4013_PIN, 50);
   pirAutoriseAuRepos = true;
 }
 
 
-// ---------- Mesure batterie stable ----------
+// ---------- Mesure de batterie ----------
 
 int mesurerBatterieStable() {
   long somme = 0;
+
   for (int i = 0; i < 5; i++) {
     somme += TimerCAM.Power.getBatteryLevel();
     delay(10);
   }
+
   return static_cast<int>(somme / 5);
 }
 
@@ -103,6 +101,7 @@ bool motDePasseValide(const String& mdp) {
   for (size_t i = 0; i < mdp.length(); i++) {
     if (!isxdigit(static_cast<unsigned char>(mdp[i]))) return false;
   }
+
   return true;
 }
 
@@ -122,15 +121,18 @@ bool chargerConfiguration() {
 
   if (prefs.isKey("config_v2")) {
     JsonDocument doc;
+
     if (deserializeJson(doc, prefs.getString("config_v2", ""))) {
       return false;
     }
+
     wifiSSID = doc["ssid"] | "";
     wifiPassword = doc["password"] | "";
     adresse = doc["broker"] | "";
     port = doc["port"] | 0;
   } else {
     if (!prefs.getBool("complete", false)) return false;
+
     wifiSSID = prefs.getString("ssid", "");
     wifiPassword = prefs.getString("password", "");
     adresse = prefs.getString("broker", "");
@@ -140,6 +142,7 @@ bool chargerConfiguration() {
   if (!parametresValides(wifiSSID, wifiPassword, adresse, port, broker)) {
     return false;
   }
+
   portMQTT = static_cast<uint16_t>(port);
   return true;
 }
@@ -164,7 +167,7 @@ bool enregistrerConfiguration(const String& ssid, const String& mdp,
 }
 
 
-// ---------- Portail de première installation ----------
+// ---------- Portail de configuration ----------
 
 void libererPhotoSiPresente() {
   if (photoEnMemoire) {
@@ -214,17 +217,22 @@ void enregistrerDepuisPortail() {
   adresse.trim();
 
   bool portNumerique = textePort.length() > 0 && textePort.length() <= 5;
+
   for (size_t i = 0; i < textePort.length(); i++) {
-    if (!isdigit(static_cast<unsigned char>(textePort[i]))) portNumerique = false;
+    if (!isdigit(static_cast<unsigned char>(textePort[i]))) {
+      portNumerique = false;
+    }
   }
 
   IPAddress ip;
   long port = portNumerique ? textePort.toInt() : 0;
+
   if (!parametresValides(ssid, mdp, adresse, port, ip)) {
     serveur.send(400, "text/plain; charset=utf-8",
                  "Vérifiez le SSID, le mot de passe, l'adresse IPv4 et le port.");
     return;
   }
+
   if (!enregistrerConfiguration(ssid, mdp, ip, port)) {
     serveur.send(500, "text/plain; charset=utf-8", "Échec de sauvegarde.");
     return;
@@ -232,15 +240,18 @@ void enregistrerDepuisPortail() {
 
   serveur.send(200, "text/plain; charset=utf-8",
                "Configuration enregistrée. Le TimerCAM va rejoindre votre Wi-Fi.");
+
   dateEnregistrementWeb = millis();
   changementDemande = true;
 }
 
 void ouvrirPortail() {
   if (PILOTER_LED_GPIO4) digitalWrite(4, LOW);
+
   libererPhotoSiPresente();
   mqtt.disconnect();
   wifiClient.stop();
+
   WiFi.setAutoReconnect(false);
   WiFi.disconnect();
   WiFi.mode(WIFI_AP);
@@ -253,6 +264,7 @@ void ouvrirPortail() {
 
   dns.start(53, "*", WiFi.softAPIP());
   serveur.begin();
+
   portailActif = true;
   changementDemande = false;
   topicConfirmation = "";
@@ -274,9 +286,11 @@ void demarrerConnexion() {
 
   mqtt.disconnect();
   wifiClient.stop();
+
   WiFi.disconnect();
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
+
   mqtt.setServer(broker, portMQTT);
   WiFi.begin(wifiSSID.c_str(), wifiPassword.c_str());
 
@@ -303,6 +317,7 @@ void recevoirConfiguration(char* topic, byte* contenu, unsigned int taille) {
   long port = doc["port"] | 0;
 
   if (id.length() != 32) return;
+
   for (size_t i = 0; i < id.length(); i++) {
     if (!isxdigit(static_cast<unsigned char>(id[i]))) return;
   }
@@ -321,6 +336,7 @@ bool connexionPrete() {
 
   if (!mqtt.connected()) {
     uint32_t maintenant = millis();
+
     if (!premiereTentativeMQTT &&
         maintenant - derniereTentativeMQTT < INTERVALLE_MQTT_MS) {
       return false;
@@ -328,6 +344,7 @@ bool connexionPrete() {
 
     premiereTentativeMQTT = false;
     derniereTentativeMQTT = maintenant;
+
     if (!mqtt.connect("timercam-nichoir-1")) {
       Serial.printf("Connexion MQTT impossible, code %d\n", mqtt.state());
       return false;
@@ -352,7 +369,9 @@ bool connexionPrete() {
 
 uint32_t lireHeureRTC() {
   rtc_datetime_t dateHeure;
+
   if (!TimerCAM.Rtc.getDateTime(&dateHeure)) return 0;
+
   if (dateHeure.date.year < 2024 || dateHeure.date.year > 2099 ||
       dateHeure.date.month < 1 || dateHeure.date.month > 12 ||
       dateHeure.date.date < 1 || dateHeure.date.date > 31 ||
@@ -369,7 +388,9 @@ uint32_t lireHeureRTC() {
 
 void memoriserDate(const char* cle, uint32_t& ancienne, uint32_t nouvelle) {
   if (!nouvelle) return;
+
   ancienne = nouvelle;
+
   if (!prefs.putUInt(cle, nouvelle)) {
     Serial.printf("Échec de mémorisation de %s en flash.\n", cle);
   }
@@ -380,23 +401,23 @@ void eteindreSysteme() {
   libererPhotoSiPresente();
 
   uint32_t maintenant = lireHeureRTC();
+
   if (!maintenant) {
     Serial.println("RTC illisible. Caméra maintenue sous tension.");
     delay(1000);
     return;
   }
 
-  // Prochain réveil RTC toutes les 5 minutes (300 s)
   uint32_t prochain = maintenant + INTERVALLE_REVEIL_RTC_SEC;
   time_t instantReveil = ((prochain + INTERVALLE_REVEIL_RTC_SEC - 1UL) /
                           INTERVALLE_REVEIL_RTC_SEC) * INTERVALLE_REVEIL_RTC_SEC;
+
   struct tm reveil;
   gmtime_r(&instantReveil, &reveil);
 
-  // Si les 5 minutes anti-spam après la dernière photo sont écoulées, on réactive le PIR
-  // pour qu'un mouvement puisse déclencher la broche AWAKE pendant la veille.
   bool photoEncoreEnCooldown = dernierePhoto && instantReveil > dernierePhoto &&
                                (instantReveil - dernierePhoto) < DELAI_PHOTO_SEC;
+
   if (pirAutoriseAuRepos && !photoEncoreEnCooldown) {
     activerPIR();
   } else {
@@ -408,7 +429,8 @@ void eteindreSysteme() {
   TimerCAM.Power.setLed(0);
 
   TimerCAM.Rtc.disableIRQ();
-  TimerCAM.Rtc.setAlarmIRQ(rtc_time_t(reveil.tm_hour, reveil.tm_min, reveil.tm_sec));
+  TimerCAM.Rtc.setAlarmIRQ(
+      rtc_time_t(reveil.tm_hour, reveil.tm_min, reveil.tm_sec));
 
   Serial.printf("Extinction (PIR %s). Prochain réveil RTC à %02d:%02d:%02d ou sur pin AWAKE.\n",
                 (!pirAutoriseAuRepos || photoEncoreEnCooldown) ? "COUPÉ" : "ACTIF",
@@ -419,7 +441,7 @@ void eteindreSysteme() {
 }
 
 
-// ---------- Batterie et photo ----------
+// ---------- Envoi batterie et photo ----------
 
 bool envoyerBatterie(int niveau) {
   char texte[16];
@@ -432,26 +454,31 @@ bool envoyerJPEG(const uint8_t* jpeg, size_t taille, int batterie) {
 
   char entete[32];
   int longueur = snprintf(entete, sizeof(entete), "NICH1\n%d %%\n", batterie);
+
   if (longueur <= 0 || static_cast<size_t>(longueur) >= sizeof(entete)) {
     return false;
   }
 
   size_t n = static_cast<size_t>(longueur);
+
   if (!mqtt.beginPublish(TOPIC_PHOTO, taille + n, false) ||
       mqtt.write(reinterpret_cast<const uint8_t*>(entete), n) != n) {
     wifiClient.stop();
     return false;
   }
 
-  // Envoi par blocs de 1024 octets pour éviter les lenteurs/blocages TCP.
   constexpr size_t TAILLE_BLOC = 1024;
   size_t envoyes = 0;
+
   while (envoyes < taille) {
-    size_t aEnvoyer = (taille - envoyes > TAILLE_BLOC) ? TAILLE_BLOC : (taille - envoyes);
+    size_t aEnvoyer = (taille - envoyes > TAILLE_BLOC)
+                        ? TAILLE_BLOC : (taille - envoyes);
+
     if (mqtt.write(jpeg + envoyes, aEnvoyer) != aEnvoyer) {
       wifiClient.stop();
       return false;
     }
+
     envoyes += aEnvoyer;
   }
 
@@ -459,6 +486,7 @@ bool envoyerJPEG(const uint8_t* jpeg, size_t taille, int batterie) {
     wifiClient.stop();
     return false;
   }
+
   return true;
 }
 
@@ -471,19 +499,20 @@ void capturerPhotoAvantWifi() {
   auto* capteur = TimerCAM.Camera.sensor;
   capteur->set_pixformat(capteur, PIXFORMAT_JPEG);
   capteur->set_framesize(capteur, FRAMESIZE_QVGA);
-  delay(300); // Stabilisation exposition
+  delay(300);
 
   for (int essai = 1; essai <= 3; essai++) {
     if (TimerCAM.Camera.get()) {
       photoEnMemoire = true;
       heureCapturePhoto = lireHeureRTC();
       memoriserDate("last_photo", dernierePhoto, heureCapturePhoto);
-      // Coupe le PIR immédiatement après capture pour démarrer les 5 min anti-spam
       couperPIR();
+
       Serial.printf("Photo capturée avant Wi-Fi (%u octets). PIR coupé.\n",
                     static_cast<unsigned>(TimerCAM.Camera.fb->len));
       return;
     }
+
     Serial.printf("Échec de capture %d/3.\n", essai);
     if (essai < 3) delay(200);
   }
@@ -494,22 +523,26 @@ void traiterReveil() {
     TimerCAM.Power.setLed(0);
     const auto* photo = TimerCAM.Camera.fb;
     size_t taille = photo->len;
+
     bool envoyee = envoyerJPEG(photo->buf, taille, niveauBatterieInitial);
     libererPhotoSiPresente();
     TimerCAM.Power.setLed(0);
 
     if (envoyee) {
       memoriserDate("last_bat", derniereBatterie, heureCapturePhoto);
+
       Serial.printf("Photo publiée : %u octets, batterie %d %%.\n",
                     static_cast<unsigned>(taille), niveauBatterieInitial);
       return;
     }
+
     Serial.println("Photo capturée, mais publication MQTT en échec.");
   }
 
   uint32_t maintenant = lireHeureRTC();
   bool batterieDue = !derniereBatterie || maintenant < derniereBatterie ||
                      maintenant - derniereBatterie >= DELAI_BATTERIE_SEC;
+
   if (batterieDue && mqtt.connected()) {
     if (envoyerBatterie(niveauBatterieInitial)) {
       memoriserDate("last_bat", derniereBatterie, maintenant);
@@ -538,11 +571,9 @@ void setup() {
 
   TimerCAM.Power.setLed(0);
 
-  // Mesure de la batterie au repos (avant caméra et Wi-Fi) pour éviter les chutes de tension.
   niveauBatterieInitial = mesurerBatterieStable();
   Serial.printf("Batterie mesurée au démarrage : %d %%\n", niveauBatterieInitial);
 
-  // Lire la cause du réveil avant de nettoyer les indicateurs du RTC.
   reveilRTC = TimerCAM.Rtc.getIRQstatus();
   TimerCAM.Rtc.disableIRQ();
 
@@ -567,7 +598,6 @@ void setup() {
   dernierePhoto = prefs.getUInt("last_photo", 0);
   derniereBatterie = prefs.getUInt("last_bat", 0);
 
-  // Vérifie si la fenêtre anti-spam de 5 min est encore active
   uint32_t maintenant = lireHeureRTC();
   bool photoRecente = dernierePhoto && maintenant >= dernierePhoto &&
                       maintenant - dernierePhoto < DELAI_PHOTO_SEC;
@@ -580,7 +610,6 @@ void setup() {
     pirAutoriseAuRepos = true;
   }
 
-  // Capture uniquement si pas en délai anti-spam (que ce soit un réveil AWAKE ou RTC)
   if (!photoRecente) {
     capturerPhotoAvantWifi();
   } else {
@@ -589,6 +618,7 @@ void setup() {
 
   serveur.on("/", HTTP_GET, afficherPortail);
   serveur.on("/enregistrer", HTTP_POST, enregistrerDepuisPortail);
+
   serveur.onNotFound([]() {
     serveur.sendHeader("Location", "http://192.168.4.1/");
     serveur.send(302, "text/plain", "");
@@ -610,18 +640,24 @@ void loop() {
   if (portailActif) {
     dns.processNextRequest();
     serveur.handleClient();
+
+    // Laisse le téléphone recevoir la réponse avant de couper le point d'accès.
     if (changementDemande && millis() - dateEnregistrementWeb >= 1500) {
       demarrerConnexion();
     }
+
     delay(2);
     return;
   }
 
+  // Si la connexion Wi-Fi ou MQTT échoue pendant 30 s,
+  // rouvrir le portail pour permettre la correction des paramètres.
   if (!connexionPrete()) {
     if (millis() - debutConnexion >= TIMEOUT_RESEAU_MS) {
-      Serial.println("Connexion impossible. Extinction pour économiser la batterie.");
-      eteindreSysteme();
+      Serial.println("Connexion impossible. Ouverture de Nichoir-Config.");
+      ouvrirPortail();
     }
+
     delay(10);
     return;
   }
