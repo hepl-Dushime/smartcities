@@ -39,6 +39,7 @@ Depuis le dossier du projet, exécuter `.venv/bin/python app.py`, puis ouvrir l�
 
 import json
 import ipaddress
+import subprocess
 import threading
 import os
 import secrets
@@ -95,6 +96,7 @@ PAGE_HTML = """<!doctype html>
 <main>
   <h1>Nichoir connecté</h1>
   <p>Informations reçues par MQTT et enregistrées dans MariaDB.</p>
+  <p>Adresse Wi-Fi du Raspberry Pi · <strong>{{ ip_pi or "indisponible" }}</strong></p>
   """ + PREMIERE_INSTALLATION + """
   <p><a href="/configuration">Modifier la configuration</a></p>
   <section class="batterie" aria-labelledby="titre-batterie">
@@ -271,7 +273,19 @@ PAGE_HTML = """<!doctype html>
 </html>"""
 
 
-BROKER_PAR_DEFAUT = "192.168.2.17"
+def adresse_wifi_pi():
+    try:
+        resultat = subprocess.run(
+            ['ip', '-4', '-o', 'addr', 'show', 'dev', 'wlan0', 'scope', 'global'],
+            capture_output=True, text=True, timeout=2, check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for ligne in resultat.stdout.splitlines():
+        champs = ligne.split()
+        if len(champs) >= 4 and champs[2] == 'inet':
+            return champs[3].split('/')[0]
+    return None
 
 FORM_CONFIG = """<!doctype html><html lang="fr"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Configuration du nichoir</title>
@@ -310,7 +324,10 @@ def transmettre_config(ssid, password, adresse, port):
     envoi = threading.Event()
     client.on_connect, client.on_subscribe, client.on_message = connexion, abonne, message
     try:
-        client.connect_async(os.getenv('NICHOIR_MQTT_HOST', BROKER_PAR_DEFAUT),
+        hote = os.getenv('NICHOIR_MQTT_HOST') or adresse_wifi_pi()
+        if not hote:
+            return 'Adresse Wi-Fi du Raspberry Pi indisponible. Vérifiez la connexion Wi-Fi.', 503
+        client.connect_async(hote,
                              int(os.getenv('NICHOIR_MQTT_PORT', '1883')))
         client.loop_start()
         if termine.wait(25):
@@ -341,7 +358,7 @@ def create_app(engine):
         if request.method == 'GET':
             return render_template_string(
                 FORM_CONFIG, token=token,
-                broker=os.getenv('NICHOIR_CAMERA_BROKER', BROKER_PAR_DEFAUT),
+                broker=os.getenv('NICHOIR_CAMERA_BROKER') or adresse_wifi_pi() or '',
             )
         if request.form.get('csrf_token') != token:
             abort(403)
@@ -377,7 +394,7 @@ def create_app(engine):
         if 'csrf_token' not in session:
             session['csrf_token'] = secrets.token_hex(32)
         return render_template_string(
-            PAGE_HTML, photos=photos[:24], suivante=len(photos) > 24, page=page,
+            PAGE_HTML, ip_pi=adresse_wifi_pi(), photos=photos[:24], suivante=len(photos) > 24, page=page,
             csrf_token=session['csrf_token'], batterie=batterie,
         )
 
@@ -465,6 +482,7 @@ def main():
     )
     app = create_app(engine)
     try:
+        print(f"Adresse Wi-Fi du Raspberry Pi : {adresse_wifi_pi() or 'indisponible'}", flush=True)
         app.run(host='0.0.0.0', port=5000, debug=False, use_reloader=False)
     finally:
         engine.dispose()
@@ -472,7 +490,6 @@ def main():
 
 if __name__ == '__main__':
     main()
-
 
 
 ```
