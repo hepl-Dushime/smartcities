@@ -195,7 +195,7 @@ input,button{box-sizing:border-box;width:100%;padding:.7em;font:inherit}
 <input name="password" type="password" maxlength="64">
 </label>
 <label>Adresse IPv4 du Raspberry Pi
-<input name="broker" placeholder="192.168.2.34" required>
+<input name="broker" placeholder="192.168.2.44" required>
 </label>
 <label>Port MQTT
 <input name="port" type="number" min="1" max="65535" value="1883" required>
