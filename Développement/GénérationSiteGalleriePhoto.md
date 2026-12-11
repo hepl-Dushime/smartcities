@@ -37,6 +37,9 @@ Depuis le dossier du projet, exécuter `.venv/bin/python app.py`, puis ouvrir l�
 ```python
 """Galerie du nichoir. Lancer avec .venv/bin/python app.py sur le Pi."""
 
+import json
+import ipaddress
+import threading
 import os
 import secrets
 from datetime import timezone
@@ -48,6 +51,12 @@ from flask import Flask, abort, jsonify, render_template_string, request, send_f
 from sqlalchemy import DateTime, bindparam, create_engine, text
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import SQLAlchemyError
+
+
+PREMIERE_INSTALLATION = """<p><strong>Première installation</strong><br>
+Connectez votre téléphone ou votre ordinateur au Wi-Fi <strong>Nichoir-Config</strong>.
+Si le portail ne s’ouvre pas automatiquement, ouvrez
+<a href="http://192.168.4.1/">http://192.168.4.1/</a> dans votre navigateur.</p>"""
 
 
 PAGE_HTML = """<!doctype html>
@@ -85,7 +94,9 @@ PAGE_HTML = """<!doctype html>
 <body>
 <main>
   <h1>Nichoir connecté</h1>
-  <p>Photos reçues par MQTT et enregistrées dans MariaDB.</p>
+  <p>Informations reçues par MQTT et enregistrées dans MariaDB.</p>
+  """ + PREMIERE_INSTALLATION + """
+  <p><a href="/configuration">Modifier la configuration</a></p>
   <section class="batterie" aria-labelledby="titre-batterie">
     <h2 id="titre-batterie">Niveau de batterie</h2>
     {% if batterie %}
@@ -260,6 +271,58 @@ PAGE_HTML = """<!doctype html>
 </html>"""
 
 
+BROKER_PAR_DEFAUT = "192.168.2.17"
+
+FORM_CONFIG = """<!doctype html><html lang="fr"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Configuration du nichoir</title>
+<style>body{max-width:30em;margin:3em auto;padding:1em;font:17px system-ui}label,input{display:block}input{padding:.6em;margin:.4em 0 1em;width:95%}</style>
+<a href="/">Galerie</a><h1>Modifier la configuration</h1>
+""" + PREMIERE_INSTALLATION + """
+<form method="post">
+<input type="hidden" name="csrf_token" value="{{token}}">
+<label>Nouveau réseau Wi-Fi<input name="ssid" required maxlength="32"></label>
+<label>Mot de passe Wi-Fi (vide pour un réseau ouvert)<input type="password" name="password" maxlength="63"></label>
+<label>Adresse IPv4 du broker accessible au TimerCAM<input name="broker" required value="{{ broker }}"></label>
+<label>Port MQTT<input name="port" type="number" min="1" max="65535" value="1883" required></label>
+<button>Enregistrer et connecter</button></form></html>"""
+
+
+def transmettre_config(ssid, password, adresse, port):
+    import paho.mqtt.client as mqtt
+    identifiant = secrets.token_hex(16)
+    ack = 'nichoir/1/config/ack/' + identifiant
+    termine = threading.Event()
+    recu = threading.Event()
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+    def connexion(c, userdata, flags, reason, properties):
+        if not reason.is_failure:
+            c.subscribe(ack)
+    def abonne(c, userdata, mid, reasons, properties):
+        if reasons and not reasons[0].is_failure and not envoi.is_set():
+            envoi.set()
+            c.publish('nichoir/1/config/set', json.dumps(dict(id=identifiant, ssid=ssid,
+                      password=password, broker=adresse, port=port), ensure_ascii=False), retain=False)
+    def message(c, userdata, msg):
+        if msg.payload == b'recu':
+            recu.set()
+        elif msg.payload == b'applique':
+            termine.set()
+    envoi = threading.Event()
+    client.on_connect, client.on_subscribe, client.on_message = connexion, abonne, message
+    try:
+        client.connect_async(os.getenv('NICHOIR_MQTT_HOST', BROKER_PAR_DEFAUT),
+                             int(os.getenv('NICHOIR_MQTT_PORT', '1883')))
+        client.loop_start()
+        if termine.wait(25):
+            return 'Configuration appliquée. Le TimerCAM a confirmé sa reconnexion. <a href="/">Galerie</a>'
+        if recu.is_set():
+            return 'Configuration reçue. Reconnexion non confirmée sur ce broker. <a href="/">Galerie</a>', 202
+        return 'Aucune confirmation reçue. Vérifiez la caméra et le broker. <a href="/">Galerie</a>', 504
+    finally:
+        client.disconnect()
+        client.loop_stop()
+
+
 def create_app(engine):
     app = Flask(__name__)
     app.secret_key = os.environ.get('NICHOIR_SECRET_KEY') or secrets.token_hex(32)
@@ -271,6 +334,29 @@ def create_app(engine):
             return 'Date inconnue · ancienne photo'
         date_locale = date_reception.replace(tzinfo=timezone.utc).astimezone(ZoneInfo('Europe/Brussels'))
         return date_locale.strftime('Reçue le %d/%m/%Y à %H:%M:%S (%Z)')
+
+    @app.route('/configuration', methods=['GET', 'POST'])
+    def configuration():
+        token = session.setdefault('csrf_token', secrets.token_hex(32))
+        if request.method == 'GET':
+            return render_template_string(
+                FORM_CONFIG, token=token,
+                broker=os.getenv('NICHOIR_CAMERA_BROKER', BROKER_PAR_DEFAUT),
+            )
+        if request.form.get('csrf_token') != token:
+            abort(403)
+        ssid = request.form.get('ssid', '')
+        password = request.form.get('password', '')
+        try:
+            adresse = str(ipaddress.IPv4Address(request.form['broker']))
+            port = int(request.form['port'])
+            if not 1 <= port <= 65535 or not 1 <= len(ssid.encode()) <= 32:
+                raise ValueError
+            if password and not 8 <= len(password.encode()) <= 63:
+                raise ValueError
+        except ValueError:
+            return 'Paramètres invalides. Revenez au formulaire.', 400
+        return transmettre_config(ssid, password, adresse, port)
 
     @app.get('/')
     def galerie():
@@ -386,6 +472,7 @@ def main():
 
 if __name__ == '__main__':
     main()
+
 
 
 ```
